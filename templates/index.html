@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>虚拟闪存卷 · SSD 回收模拟器</title>
+<title>虚拟闪存卷 · SSD 回收与冷热分置模拟器</title>
 <style>
-  :root { --free:#1b7f3a; --valid:#1f5fbf; --invalid:#b3261e; --bg:#f4f6fa; }
+  :root { --free:#1b7f3a; --valid:#1f5fbf; --invalid:#b3261e; --bg:#f4f6fa;
+          --hot:#d14900; --cold:#0e7c86; --mixed:#8a6d00; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif;
          background:var(--bg); color:#1d2433; }
@@ -20,23 +21,41 @@
   .card h2 { margin:0 0 12px; font-size:15px; color:#10233f;
              border-bottom:1px solid #e6eaf2; padding-bottom:8px; }
   .stats { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; }
-  .stat { flex:1 1 120px; background:#f0f4fb; border-radius:8px; padding:10px 12px;
+  .stat { flex:1 1 110px; background:#f0f4fb; border-radius:8px; padding:10px 12px;
           text-align:center; }
   .stat .n { font-size:22px; font-weight:700; color:#10233f; }
   .stat .l { font-size:12px; color:#5b6b85; margin-top:2px; }
+  .stat.hot .n { color:var(--hot); }
+  .stat.cold .n { color:var(--cold); }
   .blocks { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; }
   @media (max-width:640px){ .blocks{ grid-template-columns:repeat(2,1fr);} }
   .block { border:2px solid #d8deea; border-radius:8px; padding:10px; }
   .block.reclaim { border-color:#d18b00; background:#fff8ec; }
-  .block h3 { margin:0 0 8px; font-size:13px; display:flex; justify-content:space-between; }
+  .block.kind-HOT   { border-color:#f0a07a; }
+  .block.kind-COLD  { border-color:#9ccdd2; }
+  .block.kind-MIXED { border-color:#e3c878; }
+  .block h3 { margin:0 0 6px; font-size:13px; display:flex; justify-content:space-between;
+              gap:6px; align-items:center; }
+  .block .bmeta { font-size:11px; color:#5b6b85; line-height:1.7; margin-bottom:6px; }
+  .chip { display:inline-block; font-size:10.5px; padding:1px 7px; border-radius:10px;
+          font-weight:700; margin-right:4px; color:#fff; }
+  .chip.HOT   { background:var(--hot); }
+  .chip.COLD  { background:var(--cold); }
+  .chip.MIXED { background:var(--mixed); }
+  .chip.EMPTY { background:#7a8699; }
+  .chip.ghost { background:#e6eaf2; color:#5b6b85; font-weight:600; }
   .page { display:flex; align-items:center; gap:8px; border-radius:6px;
           padding:6px 8px; margin-bottom:5px; font-size:12px; color:#fff; }
   .page.FREE    { background:var(--free); }
   .page.VALID   { background:var(--valid); }
   .page.INVALID { background:var(--invalid); }
+  .page.VALID.is-hot { box-shadow: inset 3px 0 0 #ffb08a; }
   .page .ppn { font-weight:700; min-width:42px; }
   .page .meta { opacity:.92; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .page .cursor { margin-left:auto; font-weight:700; }
+  .pflag { font-size:10px; font-weight:700; border-radius:4px; padding:0 4px;
+           background:rgba(255,255,255,.25); border:1px solid rgba(255,255,255,.55); }
+  .pflag.HOT { background:#ff7a3d; border-color:#ffd2bd; }
   form.inline { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
   input,select,button { font:inherit; padding:7px 10px; border-radius:6px;
                         border:1px solid #c6cedd; }
@@ -46,6 +65,7 @@
   button.secondary { background:#5b6b85; }
   button.warn { background:#d18b00; }
   button.danger { background:#b3261e; }
+  button.hotbtn { background:var(--hot); }
   button:disabled { background:#9aa7bd; cursor:not-allowed; }
   .flash { padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px; }
   .flash.ok    { background:#e3f4e8; color:#155f2c; border:1px solid #9ed6ad; }
@@ -56,22 +76,31 @@
   th { color:#5b6b85; font-weight:600; }
   td.content { max-width:180px; overflow:hidden; text-overflow:ellipsis;
                white-space:nowrap; }
+  .cls-badge { font-size:10.5px; font-weight:700; padding:1px 8px; border-radius:10px; }
+  .cls-badge.HOT  { background:#fde4d6; color:var(--hot); }
+  .cls-badge.COLD { background:#dcf0f2; color:var(--cold); }
   .log { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:11.5px;
          padding:5px 0; border-bottom:1px dashed #e6eaf2; display:flex; gap:8px; }
   .log .ts { color:#8a96ab; }
   .log .kind { font-weight:700; min-width:96px; }
+  .log .kind.HOT-LIST { color:var(--hot); }
+  .log .kind.GC-MOVE  { color:#1f5fbf; }
+  .log .kind.WRITE-REJECT { color:#b3261e; }
   .log .msg { color:#2b3648; }
   .muted { color:#5b6b85; font-size:12px; }
   .badge { font-size:11px; padding:2px 7px; border-radius:10px; }
   .badge.on { background:#fde9c8; color:#7a5200; }
   .badge.off { background:#e6eaf2; color:#5b6b85; }
   .row-gap { margin-top:14px; }
+  .hot-current { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px;
+                  background:#fff4ec; border:1px dashed #f0a07a; border-radius:6px;
+                  padding:6px 8px; color:#9a3400; word-break:break-all; }
 </style>
 </head>
 <body>
 <header>
-  <h1>虚拟闪存卷 · SSD 在线回收（GC）模拟器</h1>
-  <p>6 个擦除块 × 每块 4 页 = 24 个物理页 ｜ 16 个逻辑页 ｜ 写过的物理页仅在整块擦除后复用 ｜ 平时至少保留 {{ s.geometry.free_floor }} 个空白页</p>
+  <h1>虚拟闪存卷 · SSD 在线回收（GC）与冷热分置模拟器</h1>
+  <p>6 个擦除块 × 每块 4 页 = 24 个物理页 ｜ 16 个逻辑页 ｜ 热页（名单内）与冷页尽量分块放置 ｜ 平时至少保留 {{ s.geometry.free_floor }} 个空白页</p>
 </header>
 <main>
   <section>
@@ -86,11 +115,15 @@
       <div class="stats">
         <div class="stat"><div class="n">{{ s.stats.host_writes }}</div><div class="l">主机写页数</div></div>
         <div class="stat"><div class="n">{{ s.stats.relocation_writes }}</div><div class="l">搬迁写页数</div></div>
+        <div class="stat hot"><div class="n">{{ s.stats.relocation_hot }}</div><div class="l">其中搬迁热页</div></div>
+        <div class="stat cold"><div class="n">{{ s.stats.relocation_cold }}</div><div class="l">其中搬迁冷页</div></div>
         <div class="stat"><div class="n">{{ s.stats.total_erases }}</div><div class="l">总擦除次数</div></div>
         <div class="stat"><div class="n">{{ s.stats.free_pages }}</div><div class="l">当前空白页</div></div>
         <div class="stat"><div class="n">{{ s.stats.free_pages_outside_reclaim }}</div><div class="l">回收块外空白页</div></div>
+        <div class="stat hot"><div class="n">{{ s.stats.valid_hot_pages }}</div><div class="l">块内有效热页</div></div>
+        <div class="stat cold"><div class="n">{{ s.stats.valid_cold_pages }}</div><div class="l">块内有效冷页</div></div>
       </div>
-      <h2>物理页状态
+      <h2>物理页状态与各块冷热分布
         {% if s.gc.active %}
           <span class="badge on">回收中：块 B{{ s.gc.block_id }}，
             {% if s.gc.next_off >= 4 %}4 页已处理完，待擦除检查
@@ -101,16 +134,24 @@
       </h2>
       <div class="blocks">
         {% for b in s.blocks %}
-        <div class="block {% if s.gc.active and s.gc.block_id == b.block_id %}reclaim{% endif %}">
+        <div class="block kind-{{ b.kind }} {% if s.gc.active and s.gc.block_id == b.block_id %}reclaim{% endif %}">
           <h3>
-            <span>块 B{{ b.block_id }}（PPN {{ b.block_id*4 }}~{{ b.block_id*4+3 }}）</span>
-            <span>擦除 {{ b.erases }} 次</span>
+            <span>块 B{{ b.block_id }}（P{{ b.block_id*4 }}~P{{ b.block_id*4+3 }}）</span>
+            <span class="chip {{ b.kind }}">{{ {'HOT':'热块','COLD':'冷块','MIXED':'混合块','EMPTY':'无有效页'}[b.kind] }}</span>
           </h3>
+          <div class="bmeta">
+            有效：<span style="color:var(--hot);font-weight:700">热 {{ b.hot_valid }}</span> ／
+            <span style="color:var(--cold);font-weight:700">冷 {{ b.cold_valid }}</span>
+            ｜ 擦除 {{ b.erases }} 次<br>
+            迁出计数：热 {{ b.reloc_hot }} 页 ／ 冷 {{ b.reloc_cold }} 页
+          </div>
           {% for p in b.pages %}
-          <div class="page {{ p.state }}">
+          <div class="page {{ p.state }} {% if p.cls == 'HOT' %}is-hot{% endif %}">
             <span class="ppn">P{{ p.ppn }}</span>
             <span class="meta">
-              {% if p.state == 'VALID' %}LPN{{ p.lpn }} · “{{ p.content }}”
+              {% if p.state == 'VALID' %}
+                <span class="pflag {{ p.cls }}">{{ '热' if p.cls == 'HOT' else '冷' }}</span>
+                LPN{{ p.lpn }} · “{{ p.content }}”
               {% elif p.state == 'INVALID' %}失效{% else %}空白{% endif %}
             </span>
             {% if s.gc.active and s.gc.block_id == b.block_id and s.gc.next_off < 4 and s.gc.next_off == p.page_in_block %}
@@ -124,16 +165,19 @@
       <p class="muted row-gap">颜色：<span style="color:var(--free)">● 空白 FREE</span> ｜
         <span style="color:var(--valid)">● 有效 VALID</span> ｜
         <span style="color:var(--invalid)">● 失效 INVALID</span>。
-        橙色边框为当前回收块；回收中的搬迁与新写都只使用该块之外的空白页。</p>
+        页上 <span class="pflag HOT">热</span>/<span class="pflag">冷</span> 标记按当前热名单判定；
+        块边框与右上角标签表示该块「覆盖后仍有效旧页」的冷热构成。橙色边框为当前回收块；
+        回收中的搬迁与新写都只使用该块之外的空白页，并由联合规划为余下待迁页预留分置布局。</p>
     </div>
 
     <div class="card row-gap">
       <h2>逻辑页视图（读回最近成功写入的内容）</h2>
       <table>
-        <tr><th>LPN</th><th>映射物理页</th><th>内容</th></tr>
+        <tr><th>LPN</th><th>温度</th><th>映射物理页</th><th>内容</th></tr>
         {% for l in s.lpns %}
         <tr>
           <td>LPN{{ l.lpn }}</td>
+          <td><span class="cls-badge {{ l.cls }}">{{ '热页' if l.cls == 'HOT' else '冷页' }}</span></td>
           <td>{{ 'P%d' % l.ppn if l.ppn is not none else '—' }}</td>
           <td class="content">{{ l.content if l.content is not none else '（未写入）' }}</td>
         </tr>
@@ -144,6 +188,25 @@
 
   <aside>
     <div class="card">
+      <h2>热逻辑页名单（冷热分置）</h2>
+      <p class="muted">
+        填写反复改写的热逻辑页号，<b>其余 LPN 一律算冷页</b>；支持逗号/空格分隔，
+        如 <code>0,1,2,3</code>。留空保存 = 全部冷页（旧卷默认）。
+        改名单后<b>只影响之后的分配</b>，已有页留在原处、不立即搬迁；
+        下次写入或回收搬迁时按新名单联合规划落点。
+      </p>
+      <div class="hot-current row-gap">当前名单：{{ s.hot_lpns | join(', ') if s.hot_lpns else '（空 · 全冷）' }}</div>
+      <form class="inline row-gap" method="post" action="/hotlist">
+        <input type="text" name="hot_lpns" value="{{ s.hot_lpns | join(',') }}"
+               placeholder="例如 0,1,2,3（留空=全冷）">
+        <button type="submit" class="hotbtn">保存名单</button>
+      </form>
+      <p class="muted row-gap">分配时会把「本次写入/搬迁页」与回收块内「余下待迁页」一起规划：
+        优先把热页放进热块/无有效页块、冷页放进冷块/无有效页块；存在分置布局时为后续页预留，
+        实在放不下才混放。目标是回收热块时不再连带搬动长期不变的冷页。</p>
+    </div>
+
+    <div class="card row-gap">
       <h2>主机读写</h2>
       <form class="inline" method="post" action="/write">
         <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
@@ -154,7 +217,8 @@
         <input type="number" name="lpn" min="0" max="15" required placeholder="LPN 0-15">
         <button type="submit" class="secondary">读回内容</button>
       </form>
-      <p class="muted row-gap">写入采用 out-of-place 更新：新内容落入空白页，旧物理页立即标记失效；被拒绝的写入不会改动任何原值。</p>
+      <p class="muted row-gap">写入采用 out-of-place 更新：新内容落入空白页，旧物理页立即标记失效；
+        平时空白页少于 5（写完不足 4 个余量）或回收中搬不完时，写入被拒绝且原值不变。</p>
     </div>
 
     <div class="card row-gap">
@@ -175,19 +239,24 @@
           {{ '推进一步回收' if s.gc.active else '开始回收（一步）' }}
         </button>
       </form>
-      <p class="muted row-gap">每点击一次处理一个物理页：有效页搬迁到块外空白页，失效/空白页跳过；4 页全部处理完且块内没有有效页时才允许整块擦除。</p>
+      <p class="muted row-gap">每点击一次处理一个物理页：有效页按冷热联合规划搬迁到块外空白页，
+        失效/空白页跳过；4 页全部处理完且块内没有有效页时才允许整块擦除。
+        各块的「迁出热/冷计数」可在左侧块卡片查看。</p>
     </div>
 
     <div class="card row-gap">
       <h2>演练样例 / 复位</h2>
-      <form class="inline" method="post" action="/demo/1">
+      <form class="inline" method="post" action="/demo/3">
+        <button type="submit" class="hotbtn">载入样例3：冷热分置</button>
+      </form>
+      <form class="inline row-gap" method="post" action="/demo/1">
         <button type="submit" class="secondary">载入样例1：全失效块</button>
       </form>
       <form class="inline row-gap" method="post" action="/demo/2">
         <button type="submit" class="secondary">载入样例2：混合块搬迁</button>
       </form>
       <form class="inline row-gap" method="post" action="/reset"
-            onsubmit="return confirm('确认复位整个虚拟卷？');">
+            onsubmit="return confirm('确认复位整个虚拟卷？热名单也会清空。');">
         <button type="submit" class="danger">复位为空白卷</button>
       </form>
     </div>
@@ -197,7 +266,7 @@
       {% for log in s.logs %}
       <div class="log">
         <span class="ts">{{ log.ts }}</span>
-        <span class="kind">{{ log.kind }}</span>
+        <span class="kind {{ log.kind }}">{{ log.kind }}</span>
         <span class="msg">{{ log.message }}</span>
       </div>
       {% else %}

@@ -5,7 +5,8 @@
   1. 先启动服务：docker compose up --build   （或 python app.py）
   2. python demo.py            # 样例 1：全失效块，零搬迁回收
   3. python demo.py --case 2   # 样例 2：混合块，逐页搬迁后擦除
-  4. python demo.py --case 2 --stop-after 3   # 演示中途停掉进程再重启续跑
+  4. python demo.py --case 3   # 样例 3：冷热分置，观察联合规划与搬迁计数
+  5. python demo.py --case 2 --stop-after 3   # 演示中途停掉进程再重启续跑
 
 重启续跑演练（手动）：
   python demo.py --case 2 --stop-after 3
@@ -50,7 +51,9 @@ def show(s: dict) -> None:
         if gc["active"] else "回收空闲"
     )
     print(
-        f"  主机写={s['stats']['host_writes']} 搬迁写={s['stats']['relocation_writes']} "
+        f"  热名单={s.get('hot_lpns', []) or '空(全冷)'} | "
+        f"主机写={s['stats']['host_writes']} 搬迁写={s['stats']['relocation_writes']}"
+        f"(热{s['stats'].get('relocation_hot', 0)}/冷{s['stats'].get('relocation_cold', 0)}) "
         f"总擦除={s['stats']['total_erases']} 空白页={s['stats']['free_pages']} "
         f"(块外 {s['stats']['free_pages_outside_reclaim']}) | {gc_text}"
     )
@@ -58,10 +61,17 @@ def show(s: dict) -> None:
         cells = []
         for p in b["pages"]:
             if p["state"] == "VALID":
-                cells.append(f"P{p['ppn']}=V(L{p['lpn']})")
+                tag = "H" if p.get("cls") == "HOT" else "C"
+                cells.append(f"P{p['ppn']}=V[{tag}]L{p['lpn']}")
             else:
                 cells.append(f"P{p['ppn']}={p['state'][0]}")
-        print(f"    B{b['block_id']}(擦{b['erases']}): " + " ".join(cells))
+        kind = b.get("kind", "?")
+        print(
+            f"    B{b['block_id']} [{kind}] 热有效{b.get('hot_valid', '?')}/"
+            f"冷有效{b.get('cold_valid', '?')} 擦{b['erases']} "
+            f"迁出热{b.get('reloc_hot', 0)}/冷{b.get('reloc_cold', 0)}: "
+            + " ".join(cells)
+        )
 
 
 def run_case(case: int, stop_after: int | None) -> None:
@@ -87,6 +97,46 @@ def run_case(case: int, stop_after: int | None) -> None:
         show(state())
 
 
+def run_hotcold_case() -> None:
+    """样例 3 驱动：载入冷热分置场景 -> 回收混合块 -> 热页 churn 再回收。"""
+    print("== 载入演练样例 3（冷热分置） ==")
+    call("/demo/3")
+    show(state())
+    print("== 阶段一：逐页回收混合块 B0，观察联合规划把冷页/热页分到不同块 ==")
+    for i in range(6):
+        r = call("/gc")
+        info = r.get("info", {})
+        print(f"  步骤{i + 1}: {info.get('message', r.get('error'))}")
+        show(state())
+        if info.get("action") in ("erased", "idle_no_candidate"):
+            break
+
+    print("== 阶段二：反复改写热页 LPN2/LPN3（制造热块失效），再回收热块 ==")
+    for round_i, lpn in enumerate((2, 3), start=1):
+        r = call("/write", {"lpn": str(lpn), "content": f"hot-churn-r{round_i}"})
+        print("  " + (r.get("message") or r.get("error")))
+    show(state())
+    print("== 推进回收热块（B5 或新的含失效页块），冷页应不再被搬迁 ==")
+    for i in range(6):
+        r = call("/gc")
+        info = r.get("info", {})
+        print(f"  热块回收步骤{i + 1}: {info.get('message', r.get('error'))}")
+        show(state())
+        if info.get("action") in ("erased", "idle_no_candidate"):
+            break
+
+    print("== 校验全部逻辑页内容可读 ==")
+    s = state()
+    for l in s["lpns"]:
+        if l["content"] is not None:
+            print(f"  LPN{l['lpn']}[{l['cls']}] @ P{l['ppn']}: {l['content']}")
+    print(
+        f"== 汇总：累计搬迁热页 {s['stats']['relocation_hot']}、"
+        f"冷页 {s['stats']['relocation_cold']}；"
+        "若冷页搬迁只来自最初混合块 B0，则分置达到预期 =="
+    )
+
+
 def resume(case: int) -> None:
     print("== 重启后续跑：当前持久化状态 ==")
     show(state())
@@ -106,13 +156,15 @@ def resume(case: int) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--case", type=int, choices=(1, 2), default=1)
+    ap.add_argument("--case", type=int, choices=(1, 2, 3), default=1)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--stop-after", type=int, default=None)
     args = ap.parse_args()
     try:
         if args.resume:
             resume(args.case)
+        elif args.case == 3:
+            run_hotcold_case()
         else:
             run_case(args.case, args.stop_after)
     except urllib.error.URLError:

@@ -15,8 +15,10 @@ except ImportError:  # 极简环境下仍可验证存储层逻辑
 
 from storage import (
     BLOCK_COUNT,
+    COLD,
     FREE,
     FREE_FLOOR,
+    HOT,
     INVALID,
     LPN_COUNT,
     PAGES_PER_BLOCK,
@@ -24,6 +26,7 @@ from storage import (
     VALID,
     FlashError,
     FlashStorage,
+    parse_hot_text,
 )
 
 
@@ -272,6 +275,192 @@ class StorageCase(unittest.TestCase):
         self.assertTrue(info["accepted"])
         self.assertEqual(self.st.read_page(10)["content"], "now-ok")
 
+    # 12. 热名单：默认全冷、解析校验、改名单不动旧页、重启保留、复位清空 ----
+    def test_12_hotlist_default_parse_persist(self):
+        # 全新卷默认全冷
+        self.assertEqual(self.st.get_hot_lpns(), [])
+        s = self._state()
+        self.assertEqual(s["hot_lpns"], [])
+        self.assertTrue(all(l["cls"] == COLD for l in s["lpns"]))
+        # 文本解析：中英文逗号/空格/顿号/分号、去重、排序
+        self.assertEqual(parse_hot_text("3, 1，2、1;0"), [0, 1, 2, 3])
+        self.assertEqual(parse_hot_text(""), [])
+        with self.assertRaises(FlashError):
+            parse_hot_text("0,16")
+        with self.assertRaises(FlashError):
+            parse_hot_text("a,b")
+        # 写入 4 页后公布热名单：已有页留在原处，映射不变
+        for lpn in range(4):
+            self.st.write_host(lpn, f"p{lpn}")
+        before = {lpn: self.st.read_page(lpn)["ppn"] for lpn in range(4)}
+        hot = self.st.set_hot_lpns([2, 0, 2])
+        self.assertEqual(hot, [0, 2])  # 去重排序
+        for lpn in range(4):
+            self.assertEqual(self.st.read_page(lpn)["ppn"], before[lpn])  # 不搬迁
+        s = self._state()
+        self.assertEqual(s["hot_lpns"], [0, 2])
+        # B0 首写顺序为 PPN0~3 = LPN0~3：新名单下 LPN0/LPN2 热、LPN1/LPN3 冷 -> 混合块
+        self.assertEqual(s["blocks"][0]["kind"], "MIXED")
+        self.assertEqual(s["blocks"][0]["hot_valid"], 2)
+        self.assertEqual(s["blocks"][0]["cold_valid"], 2)
+        # 重启后名单保留
+        self.st.close()
+        st2 = FlashStorage(self.db)
+        try:
+            self.assertEqual(st2.get_hot_lpns(), [0, 2])
+            self.assertEqual(st2.state()["hot_lpns"], [0, 2])
+        finally:
+            st2.close()
+        # reset 清空名单恢复全冷
+        self.st = FlashStorage(self.db)  # 重新绑定，tearDown 会 close
+        self.st.reset()
+        self.assertEqual(self.st.get_hot_lpns(), [])
+
+    # 13. 样例3 全流程：混合块联合分置，冷页去冷块、热页去热块，计数正确 ----
+    def test_13_joint_hot_cold_separation(self):
+        self.st.seed_demo_3()
+        s = self._state()
+        self.assertEqual(s["hot_lpns"], [2, 3])
+        b0 = s["blocks"][0]
+        self.assertEqual(b0["kind"], "MIXED")          # P1 冷 + P2/P3 热
+        self.assertEqual((b0["hot_valid"], b0["cold_valid"]), (2, 1))
+        self.assertEqual(self._page(0)["state"], INVALID)  # LPN0 旧页失效
+        self.assertEqual(self._page(1)["lpn"], 1)
+        self.assertEqual(self._page(2)["lpn"], 2)
+        self.assertEqual(self._page(3)["lpn"], 3)
+
+        r1 = self.st.gc_step()  # 选 B0 + 跳过 PPN0 失效
+        self.assertEqual(r1["action"], "skipped_invalid")
+        r2 = self.st.gc_step()  # PPN1 冷页 LPN1 搬迁（联合规划含两个待迁热页）
+        self.assertEqual(r2["action"], "relocated")
+        self.assertEqual(r2["cls"], COLD)
+        self.assertEqual(r2["new_ppn"], 17)           # B4 冷块最低空页
+        self.assertEqual(r2["new_block_id"], 4)
+        self.assertEqual(r2["dest_kind"], "COLD")
+        # 联合方案确实为余下两个热页预留了 B5（空有效块）
+        self.assertEqual(r2["plan"]["assign"], [4, 5, 5])
+
+        r3 = self.st.gc_step()  # PPN2 热页 LPN2 -> B5
+        self.assertEqual(r3["action"], "relocated")
+        self.assertEqual(r3["cls"], HOT)
+        self.assertEqual(r3["new_ppn"], 20)
+        self.assertEqual(r3["new_block_id"], 5)
+        r4 = self.st.gc_step()  # PPN3 热页 LPN3 -> B5（已成热块）
+        self.assertEqual(r4["action"], "relocated")
+        self.assertEqual(r4["new_ppn"], 21)
+        r5 = self.st.gc_step()  # 哨兵擦除 B0
+        self.assertEqual(r5["action"], "erased")
+
+        s = self._state()
+        self.assertFalse(s["gc"]["active"])
+        # 分布：B4 为冷块（LPN0 新页 P16 + 迁入的 LPN1 P17），B5 为热块
+        self.assertEqual(s["blocks"][4]["kind"], "COLD")
+        self.assertEqual(s["blocks"][4]["cold_valid"], 2)
+        self.assertEqual(s["blocks"][5]["kind"], "HOT")
+        self.assertEqual(s["blocks"][5]["hot_valid"], 2)
+        self.assertEqual(s["blocks"][0]["kind"], "EMPTY")  # 已擦除
+        # 源块 B0 的分温度搬迁计数：1 冷 2 热
+        self.assertEqual(s["blocks"][0]["reloc_cold"], 1)
+        self.assertEqual(s["blocks"][0]["reloc_hot"], 2)
+        # 全局计数守恒：搬迁总数 = 热 + 冷
+        self.assertEqual(s["stats"]["relocation_writes"], 3)
+        self.assertEqual(s["stats"]["relocation_hot"], 2)
+        self.assertEqual(s["stats"]["relocation_cold"], 1)
+        self.assertEqual(
+            sum(b["reloc_hot"] + b["reloc_cold"] for b in s["blocks"]),
+            s["stats"]["relocation_writes"],
+        )
+        # 全部逻辑页内容可读且正确
+        for lpn, expect in {
+            0: "cold-v0-updated",
+            1: "cold-v1",
+            2: "cold-v2",
+            3: "cold-v3",
+            15: "cold-v15",
+        }.items():
+            self.assertEqual(self.st.read_page(lpn)["content"], expect)
+        self.assertEqual(self.st.read_page(1)["ppn"], 17)
+        self.assertEqual(self.st.read_page(2)["ppn"], 20)
+        self.assertEqual(self.st.read_page(3)["ppn"], 21)
+
+    # 14. 热页 churn 再回收：只搬热页，冷块零搬迁 ---------------------------
+    def test_14_hot_churn_gc_does_not_move_cold(self):
+        self.st.seed_demo_3()
+        self._finish_gc()  # 走完 B0：冷 LPN1->B4，热 LPN2/3->B5，B0 擦除
+        # 两轮改写热页 LPN2/LPN3：新副本利用 B5 内空白洞 P22/P23
+        self.st.write_host(2, "hot-r1")
+        self.st.write_host(3, "hot-r1")
+        s = self._state()
+        self.assertEqual(self.st.read_page(2)["ppn"], 22)
+        self.assertEqual(self.st.read_page(3)["ppn"], 23)
+        # B5 现在 2 失效(P20/21) + 2 有效热(P22/23)；冷块 B1~B4 无失效
+        self.assertEqual(s["blocks"][5]["kind"], "HOT")
+        cold_reloc_before = sum(
+            b["reloc_cold"] for b in self._state()["blocks"]
+        )
+        self.assertEqual(cold_reloc_before, 1)  # 只有最初 B0 迁出的 LPN1
+
+        self._finish_gc()  # 回收 B5：跳过 2 失效，搬迁 2 热页到 B0，擦除 B5
+        s = self._state()
+        self.assertFalse(s["gc"]["active"])
+        # 第二次回收没有任何冷页被搬动
+        self.assertEqual(
+            sum(b["reloc_cold"] for b in s["blocks"]), cold_reloc_before
+        )
+        self.assertEqual(s["stats"]["relocation_hot"], 4)   # B0 两个 + B5 两个
+        self.assertEqual(s["stats"]["relocation_cold"], 1)
+        self.assertEqual(s["blocks"][5]["erases"], 1)
+        self.assertEqual(s["blocks"][0]["erases"], 1)  # B0 第一次擦除
+        # 热页内容与映射正确（落在擦除后的 B0：P0/P1）
+        self.assertEqual(self.st.read_page(2)["content"], "hot-r1")
+        self.assertEqual(self.st.read_page(3)["content"], "hot-r1")
+        self.assertEqual(self.st.read_page(2)["ppn"], 0)
+        self.assertEqual(self.st.read_page(3)["ppn"], 1)
+        # 冷页 LPN4~LPN15 仍在最初顺序写入的物理页 PPN==LPN，位置从未变化
+        for lpn in range(4, 16):
+            self.assertEqual(self.st.read_page(lpn)["ppn"], lpn)
+
+    # 15. 规划器直接验证：本次页与余下待迁页联合预留 -------------------------
+    def test_15_planner_reserves_layout_for_pending(self):
+        # 手工构造块外布局（exclude_block=0，回收块 B0 不参与）：
+        # B1 全冷 3 有效 + 1 空(P7)；B2 全热 3 有效 + 1 空(P11)；
+        # B3 无有效页且仅 2 空(P12/P13，P14/15 失效)；B4/B5 全空。
+        c = self.st.conn
+        hot = {0, 8, 9, 10}  # LPN0=本次热页；B2 三个热居民
+        c.execute("DELETE FROM hot_list")
+        c.executemany("INSERT INTO hot_list(lpn) VALUES (?)", [(n,) for n in hot])
+        setup = [
+            # ppn, block, inblock, state, lpn
+            (4, 1, 0, VALID, 5), (5, 1, 1, VALID, 6), (6, 1, 2, VALID, 7),
+            (7, 1, 3, FREE, None),
+            (8, 2, 0, VALID, 8), (9, 2, 1, VALID, 9), (10, 2, 2, VALID, 10),
+            (11, 2, 3, FREE, None),
+            (12, 3, 0, FREE, None), (13, 3, 1, FREE, None),
+            (14, 3, 2, INVALID, None), (15, 3, 3, INVALID, None),
+        ]
+        for ppn, b, k, state, lpn in setup:
+            c.execute(
+                "UPDATE pages SET state=?, lpn=? WHERE ppn=?",
+                (state, lpn, ppn),
+            )
+        c.commit()
+        # 本次=热页 LPN0；余下待迁=两个冷页
+        dest, plan = self.st._plan_allocation(
+            current_cls=HOT,
+            pending_classes=[COLD, COLD],
+            exclude_block=0,
+            hot=hot,
+        )
+        self.assertIsNotNone(dest)
+        # 最优联合方案：本次热 -> B2 同类空槽 P11；两个冷 -> B1 同类槽 P7 + B3 空块
+        self.assertEqual(plan["assign"], [2, 1, 3])
+        self.assertEqual(dest["ppn"], 11)
+        self.assertEqual(dest["block_id"], 2)
+        # 单页请求退化为按温度亲和 + 低块号
+        dest1, plan1 = self.st._plan_allocation(HOT, [], 0, hot)
+        self.assertEqual(plan1["assign"], [2])
+        self.assertEqual(dest1["ppn"], 11)
+
 
 @unittest.skipUnless(HAVE_FLASK, "环境未安装 Flask，跳过 HTTP 层测试")
 class HttpCase(unittest.TestCase):
@@ -332,7 +521,57 @@ class HttpCase(unittest.TestCase):
     def test_http_index_renders(self):
         r = self.client.get("/")
         self.assertEqual(r.status_code, 200)
-        self.assertIn("虚拟闪存卷", r.get_data(as_text=True))
+        html = r.get_data(as_text=True)
+        self.assertIn("虚拟闪存卷", html)
+        self.assertIn("热逻辑页名单", html)
+        self.assertIn("样例3", html)
+
+    def test_http_hotlist_api_form_and_validation(self):
+        r = self.client.get("/api/hotlist")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["hot_lpns"], [])
+        # JSON 列表设置（去重排序）
+        r = self.client.post(
+            "/api/hotlist",
+            json={"hot_lpns": [3, 1, 1, 0]},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.get_json()["hot_lpns"], [0, 1, 3])
+        # 网页表单文本设置（走 /hotlist，成功后 302 回首页）
+        r = self.client.post("/hotlist", data={"hot_lpns": "2,0"})
+        self.assertEqual(r.status_code, 302)
+        s = self.client.get("/api/state").get_json()["state"]
+        self.assertEqual(s["hot_lpns"], [0, 2])
+        self.assertEqual([l["cls"] for l in s["lpns"] if l["lpn"] in (0, 2)],
+                         [HOT, HOT])
+        # 非法页号 -> JSON 409 且名单未被破坏
+        r = self.client.post(
+            "/hotlist",
+            data={"hot_lpns": "99"},
+            headers={"Accept": "application/json"},
+        )
+        self.assertEqual(r.status_code, 409)
+        self.assertFalse(r.get_json()["ok"])
+        self.assertEqual(self.client.get("/api/hotlist").get_json()["hot_lpns"], [0, 2])
+        # 首页回填当前名单
+        html = self.client.get("/").get_data(as_text=True)
+        self.assertIn('value="0,2"', html)
+        # 样例 3 可经 HTTP 载入并完成一次冷热分置回收
+        r = self.client.post("/demo/3", headers={"Accept": "application/json"})
+        self.assertEqual(r.status_code, 200)
+        for _ in range(7):
+            r = self.client.post("/gc", headers={"Accept": "application/json"})
+            self.assertEqual(r.status_code, 200)
+            if r.get_json()["info"].get("action") == "erased":
+                break
+        else:
+            self.fail("样例3 回收未在预期步数内擦除")
+        s = self.client.get("/api/state").get_json()["state"]
+        self.assertEqual(s["stats"]["relocation_hot"], 2)
+        self.assertEqual(s["stats"]["relocation_cold"], 1)
+        self.assertEqual(s["blocks"][5]["kind"], "HOT")
+        self.assertEqual(s["blocks"][4]["kind"], "COLD")
 
 
 if __name__ == "__main__":
